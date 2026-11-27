@@ -1,6 +1,7 @@
 package vn.chatcall.ui;
 
 import java.awt.BorderLayout;
+import java.awt.Desktop;
 import java.awt.Dimension;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
@@ -9,6 +10,7 @@ import java.net.BindException;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
@@ -20,6 +22,7 @@ import vn.chatcall.media.VoiceEngine;
 import vn.chatcall.net.ChatClient;
 import vn.chatcall.net.ChatServer;
 import vn.chatcall.util.Net;
+import vn.chatcall.util.TransferLog;
 
 /** Cửa sổ chính: sảnh tạo/tham gia và phòng chat, gọi thoại. */
 public final class MainFrame extends JFrame {
@@ -217,6 +220,27 @@ public final class MainFrame extends JFrame {
             engine.setMicOn(on);
             if (current != null) {
                 current.setMicOn(on);
+            }
+        }
+
+        @Override
+        public void transferLog() {
+            Path log = TransferLog.defaultPath();
+            try {
+                if (Files.exists(log) && Desktop.isDesktopSupported()
+                        && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+                    Desktop.getDesktop().open(log.toFile());
+                    return;
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Không mở được bằng ứng dụng ngoài: hiển thị đường dẫn trong phòng.
+            }
+            RoomPanel current = room;
+            if (current != null) {
+                current.addSystem(Files.exists(log)
+                        ? "Nhật ký truyền tệp: " + log.toAbsolutePath()
+                        : "Chưa có sự cố nào được ghi. Nhật ký sẽ tạo tại: "
+                                + log.toAbsolutePath());
             }
         }
 

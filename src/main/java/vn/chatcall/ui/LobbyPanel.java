@@ -179,7 +179,7 @@ public final class LobbyPanel extends JPanel {
         regenerate.addActionListener(e -> hostCode.setText(Codes.roomCode()));
         codeRow.add(regenerate, BorderLayout.EAST);
         codeRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 38));
-        form.add(fieldBlock("Mã phòng (bật mã hóa AES-256)", codeRow));
+        form.add(fieldBlock("Mã phòng (bật SRP-6a + AES-256-GCM)", codeRow));
         return form;
     }
 
@@ -257,8 +257,8 @@ public final class LobbyPanel extends JPanel {
             showError("Cổng phải từ 1024 đến 65535.");
             return;
         }
-        if (!code.isEmpty() && code.length() < 4) {
-            showError("Mã phòng cần ít nhất 4 ký tự (hoặc để trống).");
+        if (!code.isEmpty() && code.length() < 8) {
+            showError("Mã phòng cần ít nhất 8 ký tự để khó dò (hoặc để trống).");
             return;
         }
         if (host) {

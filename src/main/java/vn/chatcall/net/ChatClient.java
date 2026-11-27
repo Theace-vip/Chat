@@ -5,6 +5,7 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.file.Files;
@@ -14,7 +15,6 @@ import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -22,8 +22,19 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.crypto.SecretKey;
 import vn.chatcall.util.Filenames;
+import vn.chatcall.util.TransferLog;
 
-/** Client tham gia một phòng chat/gọi thoại. */
+/**
+ * Client tham gia một phòng chat/gọi thoại.
+ *
+ * <p>Xác thực bằng SRP-6a nên mã phòng không đi qua mạng và không thể dò ngoại
+ * tuyến từ transcript. Sau khi hai bên xác thực lẫn nhau, toàn bộ frame được
+ * mã hóa AES-256-GCM.</p>
+ *
+ * <p>Tệp nhận được ghi ra tệp tạm, kiểm tra đủ số byte, đúng thứ tự chunk và
+ * SHA-256 rồi mới đổi tên. Mọi sự cố truyền tệp được ghi vào
+ * {@link TransferLog}.</p>
+ */
 public final class ChatClient implements AutoCloseable {
 
     public interface Listener {
@@ -63,6 +74,7 @@ public final class ChatClient implements AutoCloseable {
     private final String requestedName;
     private final String password;
     private final Path downloadDir;
+    private final Path logFile;
     private final Listener listener;
     private final Map<String, Incoming> incoming = new ConcurrentHashMap<>();
     private final Map<String, String> sentNames = new ConcurrentHashMap<>();
@@ -77,12 +89,18 @@ public final class ChatClient implements AutoCloseable {
 
     public ChatClient(String host, int port, String name, String password,
             Path downloadDir, Listener listener) {
+        this(host, port, name, password, downloadDir, listener, TransferLog.defaultPath());
+    }
+
+    public ChatClient(String host, int port, String name, String password,
+            Path downloadDir, Listener listener, Path logFile) {
         this.host = host;
         this.port = port;
         this.requestedName = name == null ? "" : name.trim();
         this.password = password == null ? "" : password;
         this.downloadDir = downloadDir == null ? Paths.get("received") : downloadDir;
         this.listener = Objects.requireNonNull(listener);
+        this.logFile = logFile;
     }
 
     public void connect() throws IOException {
@@ -91,8 +109,8 @@ public final class ChatClient implements AutoCloseable {
         }
         Socket socket = new Socket();
         try {
-            socket.connect(new InetSocketAddress(host, port), 8_000);
-            socket.setSoTimeout(12_000);
+            socket.connect(new InetSocketAddress(host, port), 10_000);
+            socket.setSoTimeout(20_000);
             Wire connection = new Wire(socket);
 
             Frame helloFrame = connection.read();
@@ -103,24 +121,35 @@ public final class ChatClient implements AutoCloseable {
             if (hello.version() != Protocol.VERSION) {
                 throw new IOException("Phiên bản chương trình không khớp.");
             }
-
-            boolean serverNeedsPassword = hello.authRequired();
-            if (serverNeedsPassword && password.isBlank()) {
+            if (hello.authRequired() && password.isBlank()) {
                 throw new IOException("Phòng này yêu cầu mã phòng.");
             }
-            if (!serverNeedsPassword && !password.isBlank()) {
+            if (!hello.authRequired() && !password.isBlank()) {
                 throw new IOException("Phòng này không đặt mã. Hãy xóa mã phòng để tham gia.");
             }
 
-            byte[] connId = RoomCrypto.randomBytes(RoomCrypto.CONN_ID_BYTES);
-            byte[] verifier = new byte[0];
-            byte[] baseKey = null;
-            if (serverNeedsPassword) {
-                baseKey = RoomCrypto.baseKey(password, hello.salt(), connId);
-                verifier = RoomCrypto.verifier(baseKey);
+            byte[] sessionKey = null;
+            Srp.Client srp = null;
+            if (hello.authRequired()) {
+                srp = new Srp.Client(password);
+                connection.writeFrame(Frames.join(requestedName,
+                        Srp.minimal(srp.publicValue())));
+                Frame challengeFrame = connection.read();
+                if (challengeFrame.type() == Protocol.ERROR) {
+                    throw new IOException(Frames.parseText(challengeFrame.payload()));
+                }
+                if (challengeFrame.type() != Protocol.CHALLENGE) {
+                    throw new IOException("Máy chủ không gửi tham số xác thực.");
+                }
+                Frames.Challenge challenge = Frames.parseChallenge(challengeFrame.payload());
+                byte[] proof = srp.proof(challenge.salt(),
+                        new BigInteger(1, challenge.serverPublic()));
+                connection.writeFrame(Frames.proof(proof));
+                sessionKey = srp.sessionKey();
+            } else {
+                connection.writeFrame(Frames.join(requestedName, new byte[0]));
             }
 
-            connection.writeFrame(Frames.join(requestedName, connId, verifier));
             Frame reply = connection.read();
             if (reply.type() == Protocol.ERROR) {
                 throw new IOException(Frames.parseText(reply.payload()));
@@ -129,11 +158,12 @@ public final class ChatClient implements AutoCloseable {
                 throw new IOException("Máy chủ từ chối kết nối.");
             }
             Frames.AuthOk authOk = Frames.parseAuthOk(reply.payload());
-
-            if (serverNeedsPassword) {
-                SecretKey outKey = RoomCrypto.directionKey(baseKey, "c2s");
-                SecretKey inKey = RoomCrypto.directionKey(baseKey, "s2c");
-                connection.enableEncryption(outKey, inKey);
+            if (srp != null && sessionKey != null) {
+                if (!srp.verifyServer(authOk.serverEvidence())) {
+                    throw new IOException("Máy chủ không chứng minh được mã phòng. Kết nối bị hủy.");
+                }
+                SecretKey[] keys = RoomCrypto.clientKeys(sessionKey);
+                connection.enableEncryption(keys[0], keys[1]);
                 encrypted = true;
             }
             socket.setSoTimeout(0);
@@ -173,8 +203,8 @@ public final class ChatClient implements AutoCloseable {
         if (clean.isEmpty()) {
             return;
         }
-        if (clean.length() > 2_000) {
-            throw new IOException("Tin nhắn tối đa 2.000 ký tự.");
+        if (clean.length() > Protocol.MAX_CHAT_CHARS) {
+            throw new IOException("Tin nhắn tối đa " + Protocol.MAX_CHAT_CHARS + " ký tự.");
         }
         wire.writeFrame(Frames.chatFromClient(clean));
     }
@@ -206,24 +236,43 @@ public final class ChatClient implements AutoCloseable {
             throw new IOException("Máy không hỗ trợ SHA-256.", e);
         }
 
-        sentNames.put(fileId, fileName);
-        wire.writeFrame(Frames.fileMetaFromSender(fileId, fileName, size));
-
+        long startedAt = System.nanoTime();
         long sent = 0;
-        byte[] buffer = new byte[Protocol.CHUNK_SIZE];
-        try (InputStream in = new BufferedInputStream(Files.newInputStream(file))) {
-            int read;
-            while ((read = in.read(buffer)) > 0) {
-                digest.update(buffer, 0, read);
-                wire.writeFrame(Frames.fileChunk(fileId, buffer, 0, read));
-                sent += read;
+        sentNames.put(fileId, fileName);
+        try {
+            wire.writeFrame(Frames.fileMetaFromSender(fileId, fileName, size));
+            long seq = 0;
+            byte[] buffer = new byte[Protocol.CHUNK_SIZE];
+            try (InputStream in = new BufferedInputStream(Files.newInputStream(file))) {
+                int read;
+                while ((read = in.read(buffer)) > 0) {
+                    digest.update(buffer, 0, read);
+                    wire.writeFrame(Frames.fileChunk(fileId, seq++, buffer, 0, read));
+                    sent += read;
+                }
             }
+            if (sent != size) {
+                throw new IOException("Tệp đã thay đổi trong khi gửi.");
+            }
+            wire.writeFrame(Frames.fileEnd(fileId, HexFormat.of().formatHex(digest.digest())));
+        } catch (IOException e) {
+            TransferLog.append(logFile, TransferLog.SEND, name, fileName, size, sent,
+                    elapsed(startedAt), "n/a", TransferLog.FAILED, describe(e), encrypted);
+            throw e;
         }
-        wire.writeFrame(Frames.fileEnd(fileId, HexFormat.of().formatHex(digest.digest())));
-        if (sent != size) {
-            throw new IOException("Tệp đã thay đổi trong khi gửi.");
-        }
+        TransferLog.append(logFile, TransferLog.SEND, name, fileName, size, sent,
+                elapsed(startedAt), "computed", TransferLog.OK,
+                "đã gửi đủ byte cho máy chủ", encrypted);
         listener.onFileSent(fileName, size);
+    }
+
+    private static long elapsed(long startedAt) {
+        return (System.nanoTime() - startedAt) / 1_000_000L;
+    }
+
+    private static String describe(Exception e) {
+        String message = e.getMessage();
+        return message == null || message.isBlank() ? e.getClass().getSimpleName() : message;
     }
 
     private void ensureOpen() throws IOException {
@@ -300,6 +349,10 @@ public final class ChatClient implements AutoCloseable {
             case Protocol.FILE_ACK -> {
                 Frames.FileAck ack = Frames.parseFileAck(frame.payload());
                 String fileName = sentNames.getOrDefault(ack.id(), "tệp");
+                if (!ack.ok()) {
+                    TransferLog.append(logFile, TransferLog.SEND, ack.receiver(), fileName,
+                            0, 0, 0, "mismatch", TransferLog.FAILED, ack.message(), encrypted);
+                }
                 listener.onFileAck(ack.receiver(), fileName, ack.ok(), ack.message());
             }
             case Protocol.ERROR -> listener.onSystem(Frames.parseText(frame.payload()),
@@ -326,6 +379,8 @@ public final class ChatClient implements AutoCloseable {
                     meta.size(), temp, out, digest));
             listener.onFileStart(meta.sender(), safeName, meta.size());
         } catch (IOException | NoSuchAlgorithmException e) {
+            TransferLog.append(logFile, TransferLog.RECEIVE, meta.sender(), safeName, meta.size(),
+                    0, 0, "n/a", TransferLog.FAILED, describe(e), encrypted);
             listener.onSystem("Không nhận được tệp '" + safeName + "': " + e.getMessage(),
                     System.currentTimeMillis());
             sendAck(meta.id(), false, "Không tạo được tệp nhận.");
@@ -337,6 +392,11 @@ public final class ChatClient implements AutoCloseable {
         if (file == null) {
             return;
         }
+        if (chunk.seq() != file.expectedSeq) {
+            abort(file, "Thiếu hoặc trùng chunk: nhận #" + chunk.seq()
+                    + " nhưng cần #" + file.expectedSeq + ".");
+            return;
+        }
         if (file.received + chunk.data().length > file.size) {
             abort(file, "Dữ liệu vượt quá kích thước đã báo.");
             return;
@@ -345,6 +405,7 @@ public final class ChatClient implements AutoCloseable {
             file.out.write(chunk.data());
             file.digest.update(chunk.data());
             file.received += chunk.data().length;
+            file.expectedSeq++;
         } catch (IOException e) {
             abort(file, "Không ghi được tệp.");
         }
@@ -359,6 +420,9 @@ public final class ChatClient implements AutoCloseable {
         boolean ok = file.received == file.size && actualHash.equalsIgnoreCase(end.sha256());
         if (!ok) {
             discard(file);
+            TransferLog.append(logFile, TransferLog.RECEIVE, file.sender, file.fileName, file.size,
+                    file.received, elapsed(file.startedAt), "mismatch", TransferLog.FAILED,
+                    "kích thước hoặc SHA-256 không khớp", encrypted);
             listener.onFile(file.sender, file.fileName, false, null,
                     "Kích thước hoặc SHA-256 không khớp.");
             sendAck(file.id, false, "Tệp không toàn vẹn.");
@@ -368,6 +432,9 @@ public final class ChatClient implements AutoCloseable {
             file.out.close();
         } catch (IOException e) {
             discard(file);
+            TransferLog.append(logFile, TransferLog.RECEIVE, file.sender, file.fileName, file.size,
+                    file.received, elapsed(file.startedAt), "ok", TransferLog.FAILED,
+                    "không đóng được tệp tạm", encrypted);
             listener.onFile(file.sender, file.fileName, false, null, "Không đóng được tệp nhận.");
             sendAck(file.id, false, "Lỗi ghi tệp.");
             return;
@@ -377,11 +444,17 @@ public final class ChatClient implements AutoCloseable {
             target = saveReceived(file.temp, file.temp.getParent(), file.fileName);
         } catch (IOException e) {
             discard(file);
+            TransferLog.append(logFile, TransferLog.RECEIVE, file.sender, file.fileName, file.size,
+                    file.received, elapsed(file.startedAt), "ok", TransferLog.FAILED,
+                    "không lưu được tệp: " + describe(e), encrypted);
             listener.onFile(file.sender, file.fileName, false, null,
                     "Không lưu được tệp: " + e.getMessage());
             sendAck(file.id, false, "Không lưu được tệp.");
             return;
         }
+        TransferLog.append(logFile, TransferLog.RECEIVE, file.sender, file.fileName, file.size,
+                file.received, elapsed(file.startedAt), "ok", TransferLog.OK,
+                "SHA-256 khớp", encrypted);
         listener.onFile(file.sender, file.fileName, true, target, "SHA-256 khớp.");
         sendAck(file.id, true, "SHA-256 khớp");
     }
@@ -426,6 +499,9 @@ public final class ChatClient implements AutoCloseable {
             return;
         }
         discard(file);
+        TransferLog.append(logFile, TransferLog.RECEIVE, file.sender, file.fileName, file.size,
+                file.received, elapsed(file.startedAt), "aborted", TransferLog.ABORTED,
+                reason, encrypted);
         listener.onFile(file.sender, file.fileName, false, null, reason);
         sendAck(file.id, false, reason);
     }
@@ -458,10 +534,8 @@ public final class ChatClient implements AutoCloseable {
         if (closed) {
             return;
         }
-        String reason = e.getMessage() == null || e.getMessage().isBlank()
-                ? "Mất kết nối tới phòng." : e.getMessage();
         close();
-        listener.onDisconnected(reason);
+        listener.onDisconnected(describe(e));
     }
 
     @Override
@@ -480,6 +554,10 @@ public final class ChatClient implements AutoCloseable {
         }
         for (Incoming file : incoming.values()) {
             discard(file);
+            TransferLog.append(logFile, TransferLog.RECEIVE, file.sender, file.fileName,
+                    file.size, file.received, elapsed(file.startedAt), "incomplete",
+                    TransferLog.INCOMPLETE,
+                    "mất kết nối khi đang nhận tệp", encrypted);
         }
         incoming.clear();
     }
@@ -492,7 +570,9 @@ public final class ChatClient implements AutoCloseable {
         final Path temp;
         final OutputStream out;
         final MessageDigest digest;
+        final long startedAt = System.nanoTime();
         long received;
+        long expectedSeq;
 
         Incoming(String id, String sender, String fileName, long size, Path temp,
                 OutputStream out, MessageDigest digest) {

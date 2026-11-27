@@ -6,22 +6,19 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Dẫn xuất khóa cho một phòng.
+ * Dẫn xuất khóa phiên AES-256 cho một kết nối.
  *
- * <p>Khóa gốc = PBKDF2-HMAC-SHA256(mã phòng, salt || connId, 180.000 vòng).
- * Từ khóa gốc tách hai khóa AES-256 cho hai chiều, nhờ vậy nonce đếm từ 0 ở
- * mỗi chiều vẫn không trùng nhau.</p>
+ * <p>Khóa phiên lấy từ SRP-6a (xem {@link Srp}), sau đó tách hai khóa riêng cho
+ * hai chiều bằng HMAC-SHA256. Mỗi kết nối có khóa khác nhau nên nonce đếm từ 0
+ * ở mỗi chiều vẫn không trùng.</p>
  */
 public final class RoomCrypto {
     public static final int SALT_BYTES = 16;
-    public static final int CONN_ID_BYTES = 16;
-    public static final int VERIFIER_BYTES = 32;
-    private static final int ITERATIONS = 180_000;
+    private static final byte[] LABEL_C2S = "chatcall-c2s-v2".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] LABEL_S2C = "chatcall-s2c-v2".getBytes(StandardCharsets.UTF_8);
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private RoomCrypto() {
@@ -33,34 +30,24 @@ public final class RoomCrypto {
         return bytes;
     }
 
-    public static byte[] baseKey(String password, byte[] salt, byte[] connId)
-            throws GeneralSecurityException {
-        byte[] saltAndId = new byte[salt.length + connId.length];
-        System.arraycopy(salt, 0, saltAndId, 0, salt.length);
-        System.arraycopy(connId, 0, saltAndId, salt.length, connId.length);
-        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), saltAndId, ITERATIONS, 256);
-        try {
-            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                    .generateSecret(spec)
-                    .getEncoded();
-        } finally {
-            spec.clearPassword();
-            Arrays.fill(saltAndId, (byte) 0);
-        }
+    /** Khóa gửi/nhận của client theo thứ tự {out, in}. */
+    public static SecretKey[] clientKeys(byte[] sessionKey) throws GeneralSecurityException {
+        return new SecretKey[] {key(sessionKey, LABEL_C2S), key(sessionKey, LABEL_S2C)};
     }
 
-    public static byte[] verifier(byte[] baseKey) throws GeneralSecurityException {
-        return hmac(baseKey, "chatcall-auth-v1");
+    /** Khóa gửi/nhận của server theo thứ tự {out, in}. */
+    public static SecretKey[] serverKeys(byte[] sessionKey) throws GeneralSecurityException {
+        return new SecretKey[] {key(sessionKey, LABEL_S2C), key(sessionKey, LABEL_C2S)};
     }
 
-    public static SecretKey directionKey(byte[] baseKey, String direction)
-            throws GeneralSecurityException {
-        return new SecretKeySpec(hmac(baseKey, direction), "AES");
-    }
-
-    private static byte[] hmac(byte[] key, String label) throws GeneralSecurityException {
+    private static SecretKey key(byte[] sessionKey, byte[] label) throws GeneralSecurityException {
         Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(key, "HmacSHA256"));
-        return mac.doFinal(label.getBytes(StandardCharsets.UTF_8));
+        mac.init(new SecretKeySpec(sessionKey, "HmacSHA256"));
+        byte[] derived = mac.doFinal(label);
+        try {
+            return new SecretKeySpec(derived, "AES");
+        } finally {
+            Arrays.fill(derived, (byte) 0);
+        }
     }
 }

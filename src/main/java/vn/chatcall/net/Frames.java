@@ -13,13 +13,16 @@ import java.util.List;
 /** Đóng gói và phân tích payload của giao thức. */
 final class Frames {
 
-    record Hello(int version, boolean authRequired, byte[] salt) {
+    record Hello(int version, boolean authRequired) {
     }
 
-    record Join(String name, byte[] connId, byte[] verifier) {
+    record Join(String name, byte[] clientPublic) {
     }
 
-    record AuthOk(String roomName, String name) {
+    record Challenge(byte[] salt, byte[] serverPublic) {
+    }
+
+    record AuthOk(String roomName, String name, byte[] serverEvidence) {
     }
 
     record ChatMsg(String sender, String text, long time) {
@@ -37,7 +40,7 @@ final class Frames {
     record FileMetaFromSender(String id, String name, long size) {
     }
 
-    record FileChunk(String id, byte[] data) {
+    record FileChunk(String id, long seq, byte[] data) {
     }
 
     record FileEnd(String id, String sha256) {
@@ -103,11 +106,10 @@ final class Frames {
         return value;
     }
 
-    static byte[] hello(boolean authRequired, byte[] salt) {
+    static byte[] hello(boolean authRequired) {
         return make(Protocol.HELLO, out -> {
             out.writeInt(Protocol.VERSION);
             out.writeBoolean(authRequired);
-            writeBytes(out, salt);
         });
     }
 
@@ -115,43 +117,66 @@ final class Frames {
         DataInputStream in = input(payload);
         int version = in.readInt();
         boolean auth = in.readBoolean();
-        byte[] salt = readBytes(in, 64);
-        if (salt.length != RoomCrypto.SALT_BYTES) {
-            throw new IOException("Salt không hợp lệ.");
-        }
-        return new Hello(version, auth, salt);
+        return new Hello(version, auth);
     }
 
-    static byte[] join(String name, byte[] connId, byte[] verifier) {
+    static byte[] join(String name, byte[] clientPublic) {
         return make(Protocol.JOIN, out -> {
             writeString(out, name);
-            writeBytes(out, connId);
-            writeBytes(out, verifier);
+            writeBytes(out, clientPublic);
         });
     }
 
     static Join parseJoin(byte[] payload) throws IOException {
         DataInputStream in = input(payload);
         String name = readString(in, Protocol.MAX_NAME_CHARS);
-        byte[] connId = readBytes(in, 64);
-        byte[] verifier = readBytes(in, 64);
-        if (connId.length != RoomCrypto.CONN_ID_BYTES) {
-            throw new IOException("ConnId không hợp lệ.");
-        }
-        return new Join(name, connId, verifier);
+        byte[] clientPublic = readBytes(in, Srp.PUBLIC_BYTES + 8);
+        return new Join(name, clientPublic);
     }
 
-    static byte[] authOk(String roomName, String assignedName) {
+    static byte[] challenge(byte[] salt, byte[] serverPublic) {
+        return make(Protocol.CHALLENGE, out -> {
+            writeBytes(out, salt);
+            writeBytes(out, serverPublic);
+        });
+    }
+
+    static Challenge parseChallenge(byte[] payload) throws IOException {
+        DataInputStream in = input(payload);
+        byte[] salt = readBytes(in, 64);
+        byte[] serverPublic = readBytes(in, Srp.PUBLIC_BYTES + 8);
+        if (salt.length != RoomCrypto.SALT_BYTES) {
+            throw new IOException("Salt không hợp lệ.");
+        }
+        return new Challenge(salt, serverPublic);
+    }
+
+    static byte[] proof(byte[] clientEvidence) {
+        return make(Protocol.PROOF, out -> writeBytes(out, clientEvidence));
+    }
+
+    static byte[] parseProof(byte[] payload) throws IOException {
+        byte[] evidence = readBytes(input(payload), Srp.PROOF_BYTES + 8);
+        if (evidence.length != Srp.PROOF_BYTES) {
+            throw new IOException("Bằng chứng xác thực không hợp lệ.");
+        }
+        return evidence;
+    }
+
+    static byte[] authOk(String roomName, String assignedName, byte[] serverEvidence) {
         return make(Protocol.AUTH_OK, out -> {
             writeString(out, roomName);
             writeString(out, assignedName);
+            writeBytes(out, serverEvidence);
         });
     }
 
     static AuthOk parseAuthOk(byte[] payload) throws IOException {
         DataInputStream in = input(payload);
-        return new AuthOk(readString(in, Protocol.MAX_NAME_CHARS),
-                readString(in, Protocol.MAX_NAME_CHARS));
+        String room = readString(in, Protocol.MAX_NAME_CHARS);
+        String name = readString(in, Protocol.MAX_NAME_CHARS);
+        byte[] evidence = readBytes(in, Srp.PROOF_BYTES + 8);
+        return new AuthOk(room, name, evidence);
     }
 
     static byte[] text(int type, String message) {
@@ -208,7 +233,7 @@ final class Frames {
     static List<String> parseUsers(byte[] payload) throws IOException {
         DataInputStream in = input(payload);
         int count = in.readInt();
-        if (count < 0 || count > 200) {
+        if (count < 0 || count > Protocol.MAX_CLIENTS) {
             throw new IOException("Danh sách người dùng không hợp lệ.");
         }
         List<String> names = new ArrayList<>(count);
@@ -272,13 +297,14 @@ final class Frames {
                 readString(in, 32), readString(in, 200), in.readLong());
     }
 
-    static byte[] fileChunk(String id, byte[] data) {
-        return fileChunk(id, data, 0, data.length);
+    static byte[] fileChunk(String id, long seq, byte[] data) {
+        return fileChunk(id, seq, data, 0, data.length);
     }
 
-    static byte[] fileChunk(String id, byte[] data, int offset, int length) {
+    static byte[] fileChunk(String id, long seq, byte[] data, int offset, int length) {
         return make(Protocol.FILE_CHUNK, out -> {
             writeString(out, id);
+            out.writeLong(seq);
             out.writeInt(length);
             out.write(data, offset, length);
         });
@@ -287,6 +313,7 @@ final class Frames {
     static FileChunk parseFileChunk(byte[] payload) throws IOException {
         DataInputStream in = input(payload);
         String id = readString(in, 32);
+        long seq = in.readLong();
         int length = in.readInt();
         if (length < 0 || length > Protocol.CHUNK_SIZE) {
             throw new IOException("Chunk không hợp lệ.");
@@ -295,7 +322,7 @@ final class Frames {
         if (data.length != length) {
             throw new IOException("Chunk bị cắt.");
         }
-        return new FileChunk(id, data);
+        return new FileChunk(id, seq, data);
     }
 
     static byte[] fileEnd(String id, String sha256) {

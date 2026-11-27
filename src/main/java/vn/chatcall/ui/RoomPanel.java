@@ -36,6 +36,8 @@ public final class RoomPanel extends JPanel {
 
         void mic(boolean on);
 
+        void transferLog();
+
         void leave();
     }
 
@@ -82,6 +84,10 @@ public final class RoomPanel extends JPanel {
         chips.add(usersChip);
         chips.add(cryptoChip);
         chips.add(latencyChip);
+        Widgets.SoftButton log = new Widgets.SoftButton("Nhật ký tệp");
+        log.setToolTipText("Mở nhật ký truyền tệp để tra cứu sự cố");
+        log.addActionListener(e -> actions.transferLog());
+        chips.add(log);
         Widgets.SoftButton leave = new Widgets.SoftButton("Rời phòng");
         leave.addActionListener(e -> actions.leave());
         chips.add(leave);
@@ -263,7 +269,7 @@ public final class RoomPanel extends JPanel {
         cryptoChip.setTone(encrypted ? Theme.OK_SOFT : Theme.WARN_SOFT,
                 encrypted ? Theme.OK : Theme.WARN);
         cryptoChip.setToolTipText(encrypted
-                ? "AES-256-GCM với khóa dẫn xuất từ mã phòng"
+                ? "SRP-6a xác thực hai chiều, sau đó AES-256-GCM cho mọi frame"
                 : "Chưa mã hóa · chỉ nên dùng trong VPN tin cậy");
     }
 

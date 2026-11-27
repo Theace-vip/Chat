@@ -2,13 +2,15 @@ package vn.chatcall.net;
 
 /** Hằng số giao thức dùng chung cho server và client. */
 public final class Protocol {
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
 
-    // Handshake
+    // Handshake (SRP-6a)
     public static final int HELLO = 1;
     public static final int JOIN = 2;
     public static final int AUTH_OK = 3;
     public static final int ERROR = 4;
+    public static final int CHALLENGE = 5;
+    public static final int PROOF = 6;
 
     // Phòng
     public static final int CHAT = 10;
@@ -24,6 +26,7 @@ public final class Protocol {
     public static final int FILE_END = 22;
     public static final int FILE_ACK = 23;
 
+    public static final int MAX_CLIENTS = 200;
     public static final int MAX_FRAME = 1_200_000;
     public static final int CHUNK_SIZE = 32 * 1024;
     public static final long MAX_FILE_SIZE = 2L * 1024 * 1024 * 1024;
