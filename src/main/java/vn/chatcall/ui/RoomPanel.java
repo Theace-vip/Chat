@@ -2,19 +2,29 @@ package vn.chatcall.ui;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.Image;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import javax.imageio.ImageIO;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
+import javax.swing.ImageIcon;
+import javax.swing.JButton;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollBar;
@@ -41,9 +51,8 @@ public final class RoomPanel extends JPanel {
         void leave();
     }
 
-    private static final DateTimeFormatter TIME =
-            DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault());
-
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm")
+            .withZone(ZoneId.systemDefault());
     private final Actions actions;
     private final JPanel messages = new JPanel();
     private final JScrollPane scroll;
@@ -191,12 +200,133 @@ public final class RoomPanel extends JPanel {
     public void addMessage(String author, String text, long time, boolean own) {
         String body = "<font color='#0F172A'>" + Widgets.html(text).replace("\n", "<br>")
                 + "</font>";
-        addBubble(own ? "Bạn" : author, body, time, own);
+        JLabel bodyLabel = new JLabel("<html><body style='width:420px'>" + body + "</body></html>");
+        bodyLabel.setFont(Theme.FONT);
+        addBubble(own ? "Bạn" : author, bodyLabel, time, own);
     }
 
-    private void addBubble(String author, String htmlBody, long time, boolean own) {
-        JLabel body = new JLabel("<html><body style='width:420px'>" + htmlBody + "</body></html>");
-        body.setFont(Theme.FONT);
+    public void addImageMessage(String author, Path path, String filename, long size, long time, boolean own) {
+        JPanel card = new JPanel();
+        card.setOpaque(false);
+        card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
+
+        JLabel imgLabel = new JLabel("Đang tải ảnh…", SwingConstants.CENTER);
+        imgLabel.setFont(Theme.SMALL);
+        imgLabel.setForeground(Theme.MUTED);
+        imgLabel.setPreferredSize(new Dimension(240, 160));
+        imgLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        imgLabel.setToolTipText("Nhấp để phóng to ảnh");
+
+        Thread.startVirtualThread(() -> {
+            try {
+                if (path != null && Files.exists(path)) {
+                    BufferedImage original = ImageIO.read(path.toFile());
+                    if (original != null) {
+                        int maxW = 260;
+                        int maxH = 200;
+                        int origW = original.getWidth();
+                        int origH = original.getHeight();
+                        double scale = Math.min((double) maxW / origW, (double) maxH / origH);
+                        int thumbW = Math.max(1, (int) Math.round(origW * scale));
+                        int thumbH = Math.max(1, (int) Math.round(origH * scale));
+
+                        Image scaled = original.getScaledInstance(thumbW, thumbH, Image.SCALE_SMOOTH);
+                        ImageIcon icon = new ImageIcon(scaled);
+                        SwingUtilities.invokeLater(() -> {
+                            imgLabel.setIcon(icon);
+                            imgLabel.setText("");
+                            imgLabel.setPreferredSize(new Dimension(thumbW, thumbH));
+                            card.revalidate();
+                            refresh();
+                        });
+                    } else {
+                        SwingUtilities.invokeLater(() -> imgLabel.setText("[Không xem được ảnh]"));
+                    }
+                }
+            } catch (Exception e) {
+                SwingUtilities.invokeLater(() -> imgLabel.setText("[Lỗi xem ảnh]"));
+            }
+        });
+
+        imgLabel.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                ImageViewer.open(path, filename);
+            }
+        });
+
+        String captionText = filename;
+        if (captionText.length() > 28) {
+            captionText = captionText.substring(0, 25) + "…";
+        }
+        JLabel info = Widgets.text(captionText + " · " + ChatMedia.formatSize(size),
+                11, Font.PLAIN, Theme.MUTED);
+        info.setToolTipText(filename + " (" + ChatMedia.formatSize(size) + ")");
+        info.setAlignmentX(LEFT_ALIGNMENT);
+        imgLabel.setAlignmentX(LEFT_ALIGNMENT);
+
+        card.add(imgLabel);
+        card.add(Box.createVerticalStrut(6));
+        card.add(info);
+
+        addBubble(own ? "Bạn" : author, card, time, own);
+    }
+
+    public void addFileMessage(String author, Path path, String filename, long size, long time, boolean own) {
+        JPanel card = new JPanel(new BorderLayout(10, 0));
+        card.setOpaque(false);
+        card.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+
+        JComponent badge = ChatMedia.createFileBadge(filename);
+        card.add(badge, BorderLayout.WEST);
+
+        JPanel center = new JPanel();
+        center.setOpaque(false);
+        center.setLayout(new BoxLayout(center, BoxLayout.Y_AXIS));
+
+        String displayName = filename;
+        if (displayName.length() > 24) {
+            displayName = displayName.substring(0, 21) + "…";
+        }
+        JLabel nameLabel = Widgets.text(displayName, 13, Font.BOLD, Theme.TEXT);
+        nameLabel.setToolTipText(filename);
+
+        JLabel sizeLabel = Widgets.text(ChatMedia.formatSize(size), 11, Font.PLAIN, Theme.MUTED);
+
+        center.add(nameLabel);
+        center.add(Box.createVerticalStrut(2));
+        center.add(sizeLabel);
+        card.add(center, BorderLayout.CENTER);
+
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        actions.setOpaque(false);
+
+        JButton openBtn = new JButton("Mở");
+        openBtn.setFont(Theme.SMALL);
+        openBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        openBtn.addActionListener(e -> ChatMedia.openFile(path, this));
+
+        JButton folderBtn = new JButton("Thư mục");
+        folderBtn.setFont(Theme.SMALL);
+        folderBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        folderBtn.addActionListener(e -> ChatMedia.openFolder(path, this));
+
+        actions.add(openBtn);
+        actions.add(folderBtn);
+        card.add(actions, BorderLayout.EAST);
+
+        card.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                ChatMedia.openFile(path, RoomPanel.this);
+            }
+        });
+
+        card.setPreferredSize(new Dimension(320, 48));
+        addBubble(own ? "Bạn" : author, card, time, own);
+    }
+
+    private void addBubble(String author, JComponent content, long time, boolean own) {
         JLabel meta = Widgets.text((own ? "Bạn" : author) + " · "
                 + TIME.format(Instant.ofEpochMilli(time)), 10, Font.PLAIN, Theme.MUTED);
         meta.setHorizontalAlignment(own ? SwingConstants.RIGHT : SwingConstants.LEFT);
@@ -205,7 +335,7 @@ public final class RoomPanel extends JPanel {
                 own ? Theme.ACCENT_SOFT : Theme.BUBBLE, 15);
         bubble.setLayout(new BorderLayout());
         bubble.setBorder(new EmptyBorder(8, 12, 8, 12));
-        bubble.add(body, BorderLayout.CENTER);
+        bubble.add(content, BorderLayout.CENTER);
 
         JPanel column = new JPanel();
         column.setOpaque(false);
