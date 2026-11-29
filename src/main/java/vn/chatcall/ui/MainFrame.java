@@ -192,7 +192,19 @@ public final class MainFrame extends JFrame {
                 return;
             }
             Path file = chooser.getSelectedFile().toPath();
-            current.addSystem("Đang gửi tệp '" + file.getFileName() + "'…");
+            String fileName = file.getFileName().toString();
+            long size = 0;
+            try {
+                size = Files.size(file);
+            } catch (Exception ignored) {
+            }
+            final long fileSize = size;
+            long now = System.currentTimeMillis();
+            if (ChatMedia.isImage(fileName)) {
+                current.addImageMessage(myName, file, fileName, fileSize, now, true);
+            } else {
+                current.addFileMessage(myName, file, fileName, fileSize, now, true);
+            }
             Thread.startVirtualThread(() -> {
                 try {
                     connection.sendFile(file);
@@ -385,7 +397,21 @@ public final class MainFrame extends JFrame {
             if (current != null) {
                 SwingUtilities.invokeLater(() -> {
                     if (room == current) {
-                        current.addFileNotice(sender, name, ok, path, message);
+                        if (ok && path != null && Files.exists(path)) {
+                            long size = 0;
+                            try {
+                                size = Files.size(path);
+                            } catch (Exception ignored) {
+                            }
+                            long now = System.currentTimeMillis();
+                            if (ChatMedia.isImage(name)) {
+                                current.addImageMessage(sender, path, name, size, now, false);
+                            } else {
+                                current.addFileMessage(sender, path, name, size, now, false);
+                            }
+                        } else {
+                            current.addFileNotice(sender, name, ok, path, message);
+                        }
                     }
                 });
             }
